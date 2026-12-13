@@ -179,6 +179,9 @@ RULES: List[Rule] = [
     # ---- bfd-specific
     K("--print-memory-usage"),
     K("--no-warn-rwx-segments"), K("--warn-rwx-segments"),
+    # GNU ld takes the unambiguous abbreviation; eld ignores it, warning
+    R("--no-warn-rwx-segment", "--no-warn-rwx-segments", "eld wants the full name"),
+    R("--warn-rwx-segment", "--warn-rwx-segments", "eld wants the full name"),
     D("--warn-execstack", linkers=BFD), D("--no-warn-execstack", linkers=BFD),
     D("--ctf-*", linkers=BFD), D("--gc-keep-exported", linkers=BFD),
     D("--enable-non-contiguous-regions", linkers=BFD), D("--enable-non-contiguous-regions-warnings", linkers=BFD),

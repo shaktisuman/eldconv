@@ -86,14 +86,21 @@ def include_block(eld_mk_rel: str) -> str:
 ENTRY_POINT_NAMES = ("Makefile", "makefile", "GNUmakefile", "Makefile.in")  # .in: hand-written ./configure templates
 
 
-def needs_include(original: str, converted: str, depth: int, name: str = "Makefile") -> bool:
+def needs_include(original: str, converted: str, depth: int, name: str = "Makefile",
+                  rooted: bool = True) -> bool:
     """True if this makefile must pull in eld.mk itself.
 
     Entry-point makefiles do; so does any makefile that now refers to
     $(ELD_SHIM_LD) and might be built standalone. The rest inherit the
     variables from the top-level make, so leaving them untouched keeps the
     conversion small and avoids an include landing in an awkward place.
+
+    A tree with no makefile at its top (`rooted` false: a collection of projects
+    such as FreeRTOS's demos) has no top-level make to inherit from, and make may
+    be started in any directory that has one, so each of them is an entry point.
+    Under a parent make the include is skipped (`ifndef ELD_SHIM_LD`). A nested
+    Makefile.in is a fragment or a template there, not a file make is run on.
     """
-    if depth == 0 and name in ENTRY_POINT_NAMES:
+    if name in ENTRY_POINT_NAMES and (depth == 0 or (not rooted and name != "Makefile.in")):
         return True
     return "$(ELD_SHIM_LD)" in converted

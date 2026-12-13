@@ -73,6 +73,13 @@ See **[docs/USAGE.md](docs/USAGE.md)** for per-build-system recipes (CMake, Make
 a hand-written `configure`, Meson, GN, Ninja, cross builds such as the Linux kernel), every option,
 the report format, CI integration and troubleshooting.
 
+FreeRTOS, a tree of many separate projects, is set up and checked as a whole
+([details](docs/USAGE.md#trees-of-many-projects-freertos)):
+
+```sh
+eldconv convert FreeRTOS FreeRTOS-eld --eld /path/to/ld.eld --setup --check
+```
+
 ## Commands
 
 | command | purpose |
@@ -109,7 +116,8 @@ Common `convert` options:
 | rewritten build files | all | linker flags translated; `-fuse-ld=`, `--ld-path=`, `CMAKE_LINKER_TYPE`, `LD=ld.xxx`, `mold -run` removed |
 | `eld-bin/ld` | all | shim: logs the link command, strips GCC LTO plugin arguments, execs `ld.eld` |
 | `eld-toolchain.cmake`, `eld-project-include.cmake`, `build-eld.sh` | CMake | selects the shim in a way that survives `CMakeLists` overwriting link flags |
-| `eld.mk` | Make | `LD`, `LDFLAGS += -B…`, exported `COMPILER_PATH`; included by entry-point makefiles |
+| `eld.mk` | Make | `LD`, `LDFLAGS += -B…`, exported `COMPILER_PATH`; included by entry-point makefiles (all of them when the top has none) |
+| rewritten linker scripts | all | constructs eld reads differently from GNU ld ([details](docs/USAGE.md#linker-scripts)) |
 | `eld-args.gn` | GN | pins `use_lld`/`use_mold` off; shim spliced into every `tool("link")` |
 | `meson` link arguments | Meson | injected after `project()` |
 | `configure LDFLAGS` + libtool patch | Autotools | so shared-library links also go through eld |
@@ -175,9 +183,19 @@ Configure-time probe links (CMake `try_compile`, autoconf `conftest`, Meson sani
   read. It needs a Python 3 on the build machine; `ELDCONV_KEEP_STACK=1` turns it off. `check` reports
   an output without `PT_GNU_STACK` where that means an executable stack.
 - **eld on x86_64 emits no copy relocations**: a dynamic executable that uses shared-library
-  data (`stdout`, `environ`, C++ vtables) links and then segfaults. `check` fails such binaries on
-  purpose; `--allow-unresolved-data` downgrades that to a warning so the conversion itself can still
-  be verified. aarch64, arm, riscv64 and hexagon are not affected by this check.
+  data (`stdout`, `environ`, C++ vtables) links and then segfaults. Converted Make and CMake builds
+  compile x86_64 Linux code to reach such data through the GOT, which needs none
+  (`ELDCONV_KEEP_DIRECT_ACCESS=1` turns that off). Objects built another way still crash: `check`
+  fails such binaries on purpose; `--allow-unresolved-data` downgrades that to a warning.
+  aarch64, arm, riscv64 and hexagon are not affected by this check.
+- **eld reads some GNU ld linker scripts differently** (a library named by a section pattern,
+  `. = N` inside an output section, sections the script does not mention, `AT>` on `.bss`;
+  [the list](docs/USAGE.md#linker-scripts)). `convert` rewrites these in the scripts it finds;
+  scripts generated during a build are not seen. Code a script does not mention can end up
+  elsewhere than with GNU ld; `check` fails that, and the script has to name the section.
+- **eld defines no `__bss_start__`/`__bss_end__` without a linker script**, so CMake's compiler
+  check fails on some bare-metal Arm toolchains; pass
+  `--cmake-arg=-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY`.
 - Options computed by a build at run time (inside `$(shell …)`, configure probes) cannot be seen
   statically. The shim removes the harmless ones (`-z cet-report=…`, `-z ibt`, …); `check` reports the rest.
 - A response file the converter can find in the tree is converted; one generated during the build is
