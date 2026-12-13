@@ -1,5 +1,6 @@
 """What converting FreeRTOS needed: a tree of projects with no top-level makefile, makefiles
 that link through `LD = gcc`, linker scripts eld reads differently, `check` on one project."""
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -56,9 +57,15 @@ def test_x86_64_linux_builds_avoid_copy_relocations(tmp_path):
     src = _tree(tmp_path, {"Makefile": f"CC = {cc}\nshow:\n\t@echo [$(CFLAGS)]\n"})
     dst = tmp_path / "dst"
     convert_project(src, dst, eld="/bin/true")
-    assert "-mno-direct-extern-access" in _make(dst, "show", "MACHINE=x86_64-linux-gnu")
-    assert "-mno-direct" not in _make(dst, "show", "MACHINE=arm-none-eabi")
-    assert "-mno-direct" not in _make(dst, "show", "MACHINE=x86_64-linux-gnu", "ELDCONV_KEEP_DIRECT_ACCESS=1")
+
+    def show(machine: str, *args: str) -> str:
+        # in the environment: before 4.4, make does not pass its command line on to $(shell)
+        return subprocess.run(["make", "-s", "show", *args], cwd=dst, check=True, capture_output=True,
+                              text=True, env={**os.environ, "MACHINE": machine}).stdout
+
+    assert "-mno-direct-extern-access" in show("x86_64-linux-gnu")
+    assert "-mno-direct" not in show("arm-none-eabi")
+    assert "-mno-direct" not in show("x86_64-linux-gnu", "ELDCONV_KEEP_DIRECT_ACCESS=1")
 
 
 def test_cmake_project_in_a_make_tree_gets_a_toolchain_file(tmp_path):
