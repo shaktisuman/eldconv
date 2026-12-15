@@ -61,6 +61,7 @@ class Shdr(NamedTuple):
     link: int
     info: int
     entsize: int
+    addralign: int = 0
 
 
 class Sym(NamedTuple):
@@ -157,9 +158,9 @@ class ELF:
                     raw.append(struct.unpack_from(e + "IIIIIIIIII", data, off))
         sections: List[Shdr] = []
         stroff = raw[shstrndx][4] if shstrndx < len(raw) else None
-        for name, t, fl, addr, off, size, link, info, _, entsize in raw:
+        for name, t, fl, addr, off, size, link, info, align, entsize in raw:
             sections.append(Shdr(_cstr(data, stroff + name) if stroff is not None else "",
-                                 t, fl, addr, off, size, link, info, entsize))
+                                 t, fl, addr, off, size, link, info, entsize, align))
         return cls(path, data, is64, le, etype, machine, entry, phdrs, sections)
 
     # ------------------------------------------------------------------ basics

@@ -116,6 +116,57 @@ ignored). New targets in the snapshot: riscv32 and i386.
   `--fix-cortex-a53-843419` and `--[no-]merge-exidx-entries` are accepted only for ARM/AArch64).
 - A snapshot older or newer than the eld in use is detected (`--eld-surface auto` probes and caches).
 
+## FreeRTOS (13 December 2026)
+
+FreeRTOS `881f542` (kernel `8959280`), eld `a8c0fa3` on llvm-project `09c3ed2`, GCC 15.2 for the
+host, arm-none-eabi GCC 14.2 with newlib, riscv64-unknown-elf GCC 14.2 with picolibc, Arm's
+aarch64-none-elf GCC 14.2, QEMU 10.2.
+
+`convert --setup` and then `check` on the whole tree: all 32 listed projects build with eld and
+with GNU ld and pass the comparison. Warnings remain in the reports (writable and executable
+segments, extra `DT_NEEDED` entries on the Posix demos, symbols eld discards as unused).
+
+The other 236 demo directories cannot be built this way:
+
+| demos | why |
+|---|---|
+| 99 | eld has no backend for the CPU |
+| 69 | an IDE project only |
+| 45 | IAR, Keil or Arm Compiler only, which link with their own linkers |
+| 15 | Windows simulator |
+| 5 | vendor SDK that FreeRTOS does not include |
+| 3 | Eclipse/Vitis application project |
+
+13 of the 32 were also run, eld build against GNU ld build:
+
+| demo | under QEMU or on the host |
+|---|---|
+| `RISC-V-Qemu-virt_GCC`, `RISC-V_RV32_QEMU_VIRT_GCC`, spike, RV32 SMP | same output (SMP: cores take turns) |
+| RV32 MPU | same output, the deliberate PMP fault 2 bytes earlier |
+| `CORTEX_MPS2_QEMU_IAR_GCC`, `CORTEX_LM3S6965_GCC_QEMU` | same output |
+| `CORTEX_MPU_M3_MPS2_QEMU_GCC`, `CORTEX_LM3S811_GCC` | no output; same kinds of exception |
+| `Posix_GCC`, `Echo_Posix`, `Echo_Qemu_mps2` | same output; no network traffic tried |
+| `CORTEX_LM3S102_GCC` | no such board in QEMU: both lock up |
+
+The other 19 have no emulator here: for them the evidence is the build and the layout comparison.
+
+Found, and handled in eldconv. The eld behaviour is worth reporting upstream:
+
+- a library named only by a section pattern is not opened;
+- `. = N` inside an output section is taken as an address;
+- `LOADADDR` of an empty section before an orphan is stale;
+- orphan `.bss.*` sections go after the sections following `.bss`;
+- orphan sections are placed only in `MEMORY` regions whose attributes suit them;
+- `.bss` with `AT>` counts against the load region;
+- an orphan `.eh_frame` gives `Not enough space for program headers`;
+- orphan code is placed elsewhere: a RISC-V MPU demo passed `check` and faulted at runtime, because
+  its system calls left the memory tasks may execute. `check` now fails such an image;
+- without `ENTRY()`, `start` is not used as the entry point;
+- no `__bss_start__`/`__bss_end__` without a linker script.
+
+Some demos also needed fixes of their own, applied to the converted and reference trees only; they
+are listed with their reasons in [`eldconv/data/freertos.json`](../eldconv/data/freertos.json).
+
 ## Auditing the table against a real linker
 
 ```

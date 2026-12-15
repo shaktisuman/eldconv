@@ -22,10 +22,13 @@ from typing import List
 
 from . import LINKERS, __version__
 from .audit import audit
+from . import recipe as recipes
 from .checker import default_jobs, run_check
+from .converters.make import ENTRY_POINT_NAMES
+from .tree import TREE_MARKDOWN, run_tree_check
 from .log import Log
 from .detect import SYSTEMS, detect
-from .generator import convert_project
+from .generator import convert_project, load_report
 from .rewrite import convert_driver_string, convert_raw_string
 
 
@@ -104,6 +107,12 @@ def cmd_convert(a) -> int:
     log = _log(a)
     _apply_surface(a)
     _apply_target(a)
+    if a.setup:
+        recipe = recipes.detect(Path(a.src))
+        if recipe is None:
+            print(f"error: --setup: eldconv knows of nothing to fetch for {a.src}", file=sys.stderr)
+            return 2
+        recipes.setup(recipe, Path(a.src), log=log)
     rep = convert_project(Path(a.src), Path(a.dst), eld=a.eld, source_linker=a.source_linker,
                           original_toolchain=a.toolchain_file, extra_cmake_args=" ".join(shlex.quote(x) for x in (a.cmake_arg or [])),
                           force=a.force, log=log, build_system=a.build_system)
@@ -118,7 +127,40 @@ def cmd_convert(a) -> int:
     return rc
 
 
+def _tree_recipe(dst: Path):
+    """The recipe to check `dst` with: it is a converted tree of projects with no build of its own."""
+    report = load_report(dst) or {}
+    if not report.get("recipe") or any((dst / n).is_file() for n in (*ENTRY_POINT_NAMES, "CMakeLists.txt")):
+        return None
+    return recipes.load(report["recipe"])
+
+
+def cmd_check_tree(a, recipe: dict) -> int:
+    if a.dry_run or a.build_dir or a.pre_build:
+        print("error: --dry-run, --build-dir and --pre-build apply to one project: give its directory",
+              file=sys.stderr)
+        return 2
+    res = run_tree_check(Path(a.dst), recipe, only=a.only, compare=a.compare,
+                         reference_dir=Path(a.reference_dir) if a.reference_dir else None,
+                         build_args=a.build_arg, extra_cmake=a.cmake_arg, log=_log(a),
+                         progress=None if a.json else lambda line: print(line, flush=True),
+                         eld=a.eld, jobs=a.jobs or default_jobs(), probe=not a.no_probe, clean=not a.no_clean,
+                         timeout=a.timeout, allow_unresolved_data=a.allow_unresolved_data,
+                         allow_ignored_version_scripts=a.allow_ignored_version_scripts)
+    if a.json:
+        print(json.dumps(res.as_dict(), indent=2))
+    else:
+        print(f"{res.title}: {res.summary()}; see {Path(a.dst).resolve() / TREE_MARKDOWN}")
+    return 0 if res.ok else 1
+
+
 def cmd_check(a) -> int:
+    recipe = _tree_recipe(Path(a.dst).resolve())
+    if recipe:
+        return cmd_check_tree(a, recipe)
+    if getattr(a, "only", None):
+        print("error: --only applies to a tree of projects (FreeRTOS)", file=sys.stderr)
+        return 2
     res = run_check(Path(a.dst), eld=a.eld, build_dir=Path(a.build_dir) if a.build_dir else None,
                     jobs=a.jobs or default_jobs(), dry_run=a.dry_run, extra_cmake=a.cmake_arg or [], probe=not a.no_probe,
                     clean=not a.no_clean, build_args=a.build_arg or [],
@@ -303,6 +345,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--cmake-arg", action="append", help="extra -D args for configure")
     c.add_argument("--force", action="store_true", help="replace DST if it exists")
     c.add_argument("--check", action="store_true", help="run the checker after converting")
+    c.add_argument("--setup", action="store_true",
+                   help="first fetch what SRC's projects need (a git checkout of FreeRTOS: submodules)")
     c.add_argument("--quiet", "-q", action="store_true")
     c.add_argument("--strict", action="store_true",
                    help="exit 1 if the conversion reported any error (semantics lost)")
@@ -318,6 +362,8 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument("--eld")
     k.add_argument("--cmake-arg", action="append")
     k.add_argument("--dry-run", action="store_true", help="print the commands only")
+    k.add_argument("--only", action="append", metavar="NAME",
+                   help="FreeRTOS tree: check only projects whose directory contains NAME (repeatable)")
     k.set_defaults(fn=cmd_check)
 
     au = sub.add_parser("audit", parents=[common],

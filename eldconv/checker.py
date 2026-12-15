@@ -21,7 +21,9 @@ from .elfcheck import validate
 from .flags import parse_raw
 from .log import NULL_LOG, Log
 from .report import check_markdown
-from .generator import ARGS_GN_FILE, MK_FILE, SHIM_DIR, TOOLCHAIN_FILE, load_report
+from . import recipe as recipes
+from .converters.make import ENTRY_POINT_NAMES
+from .generator import ARGS_GN_FILE, MK_FILE, REPORT_JSON, SHIM_DIR, TOOLCHAIN_FILE, load_report
 
 CHECK_REPORT = "eldconv-check.json"
 CHECK_MARKDOWN = "eldconv-check.md"
@@ -512,6 +514,51 @@ def detect_output_system(dst: Path, report: Optional[dict] = None) -> str:
                      f"(no {TOOLCHAIN_FILE}/{MK_FILE}/{ARGS_GN_FILE}/build.ninja/meson.build/configure.ac)")
 
 
+def converted_root(dst: Path) -> Path:
+    """The converted tree `dst` is, or is a directory of.
+
+    `check` can be pointed at one project inside a converted tree (a FreeRTOS demo): the
+    report and the generated selection files are then further up."""
+    if any((dst / n).exists() for n in (REPORT_JSON, MK_FILE, TOOLCHAIN_FILE, ARGS_GN_FILE)):
+        return dst
+    return next((p for p in dst.parents if (p / REPORT_JSON).is_file()), dst)
+
+
+def project_system(dst: Path, root: Path) -> str:
+    """The build system of the project directory `dst` inside the converted tree `root`."""
+    if any((dst / n).is_file() for n in ENTRY_POINT_NAMES):
+        return "make"
+    if (dst / "CMakeLists.txt").is_file() and (root / TOOLCHAIN_FILE).is_file():
+        return "cmake"
+    raise ValueError(f"{dst} is inside the converted tree {root} but has no makefile, or "
+                     "CMakeLists.txt with a generated eld toolchain file, to build")
+
+
+_TOOLCHAIN_ARG_RE = re.compile(r"^-DCMAKE_TOOLCHAIN_FILE(?::\w+)?=(.+)$")
+
+
+def split_toolchain_arg(extra_cmake: List[str], dst: Path, root: Path, ref: Path) \
+        -> Tuple[List[str], List[str]]:
+    """`--cmake-arg -DCMAKE_TOOLCHAIN_FILE=X` as the eld build and the reference build need it.
+
+    Passed through, X would replace eld's toolchain file and nothing would link with eld; the
+    eld build includes it from that file instead. The reference build uses X itself, from
+    its own tree when X is inside the converted one."""
+    eld_args: List[str] = []
+    ref_args: List[str] = []
+    for a in extra_cmake:
+        m = _TOOLCHAIN_ARG_RE.match(a)
+        if not m:
+            eld_args.append(a)
+            ref_args.append(a)
+            continue
+        path = Path(os.path.normpath(dst / m.group(1)))     # dst / absolute == absolute
+        eld_args.append(f"-DELDCONV_ORIGINAL_TOOLCHAIN={path}")
+        theirs = ref / path.relative_to(root) if path.is_relative_to(root) else path
+        ref_args.append(f"-DCMAKE_TOOLCHAIN_FILE={theirs}")
+    return eld_args, ref_args
+
+
 def _safe_to_wipe(build_dir: Path, dst: Path) -> bool:
     """May `check` delete `build_dir` before a fresh configure?
 
@@ -538,8 +585,8 @@ def _split_build_args(build_args: Optional[List[str]]) -> Tuple[List[str], List[
 
 def build_commands(dst: Path, build_dir: Path, eld: str, jobs: int, extra_cmake: List[str],
                    build_args: Optional[List[str]] = None, system: Optional[str] = None,
-                   toolchain: str = "gnu") -> List[List[str]]:
-    """Commands that build the converted tree.
+                   toolchain: str = "gnu", root: Optional[Path] = None) -> List[List[str]]:
+    """Commands that build the converted tree (or the project `dst` inside the tree `root`).
 
     `build_args` are appended to the build step: a cross build needs the same
     variables the user would pass by hand (ARCH=arm64 CROSS_COMPILE=... for the
@@ -564,7 +611,7 @@ def build_commands(dst: Path, build_dir: Path, eld: str, jobs: int, extra_cmake:
     if system == "cmake":
         return [
             ["cmake", "-S", str(dst), "-B", str(build_dir),
-             f"-DCMAKE_TOOLCHAIN_FILE={dst / TOOLCHAIN_FILE}",
+             f"-DCMAKE_TOOLCHAIN_FILE={Path(root or dst) / TOOLCHAIN_FILE}",
              "-DCMAKE_VERBOSE_MAKEFILE=ON", *extra_cmake],
             ["cmake", "--build", str(build_dir), f"-j{jobs}", *(build_args or [])],
         ]
@@ -664,14 +711,14 @@ def _make_vars_only(build_args: Optional[List[str]]) -> List[str]:
 
 
 def clean_commands(dst: Path, build_dir: Path, build_args: Optional[List[str]] = None,
-                   system: Optional[str] = None) -> List[List[str]]:
+                   system: Optional[str] = None, root: Optional[Path] = None) -> List[List[str]]:
     """Commands that force a relink, so a second `check` run still verifies something."""
     build_args = _make_vars_only(build_args)
     if system in ("cmake", "meson"):
         return []  # the build dir is removed outright
     if system == "autotools":
         return [["make", "clean"]] if (Path(dst) / "Makefile").exists() else []
-    if (Path(dst) / MK_FILE).exists():
+    if (Path(root or dst) / MK_FILE).exists():
         return [["make", "-C", str(dst), "clean", *(build_args or [])]]
     if (Path(dst) / ARGS_GN_FILE).exists() and (build_dir / "build.ninja").exists():
         return [["ninja", "-C", str(build_dir), "-t", "clean"]]
@@ -708,15 +755,32 @@ def reference_commands(ref: Path, ref_build: Path, system: str, jobs: int, extra
     return [["make", "-C", str(ref), f"-j{jobs}", *build_args]]
 
 
+def prepare_reference(src: Path, ref: Path, dst: Path, report: dict, log: Log) -> Optional[str]:
+    """Copy the original tree to `ref`, with the same recipe fixes as the converted one.
+    Returns why that cannot be done, or None."""
+    from .generator import _copy_tree
+    if ref.exists() or ref.is_symlink():
+        if not (ref / REFERENCE_MARK).is_file() or ref.is_symlink():
+            return (f"refusing to replace {ref}: it is not a reference build eldconv made "
+                    f"(no {REFERENCE_MARK}); remove it or pass --reference-dir")
+        shutil.rmtree(ref)
+    log.step(f"copying {src} -> {ref}")
+    _copy_tree(src, ref, exclude_build_dirs=True)
+    if report.get("recipe"):
+        recipes.apply_fixups(recipes.load(report["recipe"]), ref)
+    (ref / REFERENCE_MARK).write_text(f"reference build of {src} for {dst}\n")
+    return None
+
+
 def _compare_with_reference(res: CheckResult, report: dict, dst: Path, build_dir: Path, system: str,
                             jobs: int, extra_cmake: List[str], build_args: List[str],
                             pre_build: List[str], timeout: Optional[int], stream: bool, runner: Runner,
-                            reference_dir: Optional[Path], log: Log, required: bool = True) -> None:
+                            reference_dir: Optional[Path], log: Log, required: bool = True,
+                            root: Optional[Path] = None, ready: bool = False) -> None:
     """Build the original tree with its own linker and compare each eld output with the file
     of the same name there. Not `required` (the default comparison, nobody asked for it): what
     stops it is a warning, not a failed check."""
     from .elfcheck import compare
-    from .generator import _copy_tree
     from .layout import layout
     cannot = res.problems if required else res.warnings
     what = "--compare" if required else "compare with the original build"
@@ -725,25 +789,25 @@ def _compare_with_reference(res: CheckResult, report: dict, dst: Path, build_dir
         cannot.append(f"{what}: the source tree this was converted from is not recorded or no "
                       f"longer exists ({report.get('source') or 'no eldconv-report.json'})")
         return
-    ref = Path(reference_dir) if reference_dir else dst.parent / f"{dst.name}.reference"
+    root = root or dst
+    ref = Path(reference_dir) if reference_dir else root.parent / f"{root.name}.reference"
     ref = ref if ref.is_absolute() else Path.cwd() / ref
-    if ref.exists() or ref.is_symlink():
-        if not (ref / REFERENCE_MARK).is_file() or ref.is_symlink():
-            cannot.append(f"{what}: refusing to replace {ref}: it is not a reference build "
-                          f"eldconv made (no {REFERENCE_MARK}); remove it or pass --reference-dir")
+    if not (ready and (ref / REFERENCE_MARK).is_file()):
+        error = prepare_reference(src, ref, dst, report, log)
+        if error:
+            cannot.append(f"{what}: {error}")
             return
-        shutil.rmtree(ref)
     log.step(f"building the reference: {src} with its own linker, in {ref}")
-    _copy_tree(src, ref, exclude_build_dirs=True)
-    (ref / REFERENCE_MARK).write_text(f"reference build of {src} for {dst}\n")
-    ref_build = ref / build_dir.relative_to(dst) if build_dir.is_relative_to(dst) else ref / "build-eld"
+    ref_dst = ref / dst.relative_to(root)
+    ref_build = (ref / build_dir.relative_to(root) if build_dir.is_relative_to(root)
+                 else ref_dst / "build-eld")
     ref_build.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("ELDCONV_")}
     cmds = [["sh", "-c", c] for c in pre_build] + reference_commands(
-        ref, ref_build, system, jobs, extra_cmake, build_args)
+        ref_dst, ref_build, system, jobs, extra_cmake, build_args)
     ref_log = ref_build / REFERENCE_LOG
     problems: List[str] = []
-    _, _, rc = _run_commands(cmds, env, ref, ref_log, stream, runner, timeout, problems, log)
+    _, _, rc = _run_commands(cmds, env, ref_dst, ref_log, stream, runner, timeout, problems, log)
     res.reference = {"dir": str(ref), "build_dir": str(ref_build), "build_log": str(ref_log),
                      "commands": cmds, "returncode": rc, "compared": 0}
     if rc != 0:
@@ -757,8 +821,8 @@ def _compare_with_reference(res: CheckResult, report: dict, dst: Path, build_dir
         out = Path(e["output"])
         if build_dir != dst and out.is_relative_to(build_dir):
             refp = ref_build / out.relative_to(build_dir)
-        elif out.is_relative_to(dst):
-            refp = ref / out.relative_to(dst)
+        elif out.is_relative_to(root):
+            refp = ref / out.relative_to(root)
         else:
             continue
         with open_elf(refp) as r, open_elf(out) as n:
@@ -766,7 +830,7 @@ def _compare_with_reference(res: CheckResult, report: dict, dst: Path, build_dir
                 e["reference"] = None
                 res.warnings.append(f"{what}: {out}: the reference build made no ELF file {refp}")
                 continue
-            findings = compare(r, n, (str(ref), str(dst)), scripted=bool(e.get("script")))
+            findings = compare(r, n, (str(ref), str(root)), scripted=bool(e.get("script")))
             e["layout"] = {"reference": layout(r), "eld": layout(n)}
         res.reference["compared"] += 1
         e["reference"] = str(refp)
@@ -828,12 +892,15 @@ def run_check(dst: Path, eld: Optional[str] = None, build_dir: Optional[Path] = 
               build_args: Optional[List[str]] = None, timeout: Optional[int] = None,
               pre_build: Optional[List[str]] = None, allow_unresolved_data: bool = False,
               allow_ignored_version_scripts: bool = False, compare: Optional[bool] = False,
-              reference_dir: Optional[Path] = None, log: Log = NULL_LOG) -> CheckResult:
+              reference_dir: Optional[Path] = None, log: Log = NULL_LOG,
+              reference_ready: bool = False) -> CheckResult:
     """Build `dst` with eld and verify what it linked.
 
     `compare`: True builds the original tree with its own linker and compares every output
     with its counterpart, and fails the check when that cannot be done; None does the same
     when it can (the CLI's default), with a warning when it cannot; False skips it.
+    `reference_ready`: `reference_dir` was made by `prepare_reference` and is built in as it is.
+    `{tree}` in an argument stands for the tree the argument is used in.
     """
     dst = Path(dst).resolve()
     jobs = jobs or default_jobs()
@@ -842,8 +909,9 @@ def run_check(dst: Path, eld: Optional[str] = None, build_dir: Optional[Path] = 
     stream = runner is None
     runner = runner or subprocess.run
     res = CheckResult()
-    report = load_report(dst) or {}
-    log.step(f"checking {dst}")
+    root = converted_root(dst)
+    report = load_report(root) or {}
+    log.step(f"checking {dst}" + (f" (in the converted tree {root})" if root != dst else ""))
     eld_path = find_eld(eld or report.get("eld"))
     if eld_path is None:
         res.problems.append("ld.eld not found (pass --eld or put it on PATH)")
@@ -868,10 +936,19 @@ def run_check(dst: Path, eld: Optional[str] = None, build_dir: Optional[Path] = 
     res.build_dir = str(build_dir)
     log.info(f"build dir: {build_dir}")
     log_path = build_dir / LOG_NAME
-    system = detect_output_system(dst, report)
+    system = detect_output_system(root, report) if root == dst else project_system(dst, root)
     toolchain = ((report.get("build") or {}).get("toolchain")) or "gnu"
-    res.commands = build_commands(dst, build_dir, eld_path, jobs, extra_cmake or [], build_args,
-                                  system=system, toolchain=toolchain)
+    ref_dir = Path(os.path.abspath(reference_dir or root.parent / f"{root.name}.reference"))
+    extra_cmake, ref_cmake = list(extra_cmake or []), list(extra_cmake or [])
+    ref_args = [a.replace("{tree}", str(ref_dir)) for a in build_args or []]
+    build_args = [a.replace("{tree}", str(root)) for a in build_args or []]
+    extra_cmake = [a.replace("{tree}", str(root)) for a in extra_cmake]
+    ref_cmake = [a.replace("{tree}", str(ref_dir)) for a in ref_cmake]
+    if system == "cmake":
+        extra_cmake, _ = split_toolchain_arg(extra_cmake, dst, root, ref_dir)
+        _, ref_cmake = split_toolchain_arg(ref_cmake, dst, root, ref_dir)
+    res.commands = build_commands(dst, build_dir, eld_path, jobs, extra_cmake, build_args,
+                                  system=system, toolchain=toolchain, root=root)
     res.commands = [["sh", "-c", c] for c in (pre_build or [])] + res.commands
     if dry_run:
         res.ok = True
@@ -896,7 +973,7 @@ def run_check(dst: Path, eld: Optional[str] = None, build_dir: Optional[Path] = 
     if clean:
         # Without this an up-to-date tree relinks nothing and the check cannot
         # tell "eld linked everything" from "nothing was linked at all".
-        for cmd in clean_commands(dst, build_dir, build_args, system):
+        for cmd in clean_commands(dst, build_dir, build_args, system, root):
             log.command(cmd, str(dst))
             try:
                 runner(cmd, capture_output=True, text=True, env=env, cwd=str(dst),
@@ -984,6 +1061,9 @@ def run_check(dst: Path, eld: Optional[str] = None, build_dir: Optional[Path] = 
             res.problems.append(msg)
     if rc != 0:
         res.problems.append(f"build failed (rc={rc})")
+        if system == "make" and not any((dst / n).is_file() for n in ENTRY_POINT_NAMES):
+            res.problems.append(f"there is no makefile in {dst}: if the tree holds several projects, "
+                                "run `eldconv check` on the directory of one of them")
     if not invs:
         if rc != 0:
             # "up to date?" or "selection not applied" would send the user the wrong way
@@ -1018,7 +1098,8 @@ def run_check(dst: Path, eld: Optional[str] = None, build_dir: Optional[Path] = 
                 msg = (f"{e['output']}: undefined data symbol(s) with no relocation ({', '.join(bad[:6])}): "
                        "the linker left them unresolved, so the program will crash when it uses them "
                        "(a linker limitation -- eld 24.0's x86_64 backend emits no copy relocations -- "
-                       "not something the conversion can fix)")
+                       "the converted Make and CMake builds compile with -mno-direct-extern-access to avoid "
+                       "it; build these objects that way, or with -fPIC)")
                 (res.warnings if allow_unresolved_data else res.problems).append(msg)
     kcfg = kconfig(dst, build_dir)
     for e in res.outputs:
@@ -1057,9 +1138,10 @@ def run_check(dst: Path, eld: Optional[str] = None, build_dir: Optional[Path] = 
                 f"{e['output']}: {'malformed ELF: ' if f.level == 'error' else ''}{f.message}")
     if compare is not False:
         if rc == 0 and invs:
-            _compare_with_reference(res, report, dst, build_dir, system, jobs, extra_cmake or [],
-                                    build_args or [], pre_build or [], timeout, stream, runner,
-                                    reference_dir, log, required=bool(compare))
+            _compare_with_reference(res, report, dst, build_dir, system, jobs, ref_cmake,
+                                    ref_args, pre_build or [], timeout, stream, runner,
+                                    reference_dir, log, required=bool(compare), root=root,
+                                    ready=reference_ready)
         elif compare:
             res.warnings.append("--compare: skipped, the eld build did not link anything to compare")
     if res.unknown_flags:

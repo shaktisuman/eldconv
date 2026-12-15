@@ -283,3 +283,34 @@ def test_compare_passes_scripted_through(tmp_path):
         assert ("error", "base") in {(f.level, f.what) for f in compare(a, b, scripted=True)}
         assert ("error", "base") not in {(f.level, f.what) for f in compare(a, b)}
         assert any(p.type == PT_LOAD for p in b.phdrs)
+
+
+@needs_cc
+def test_bytes_after_a_whole_range_are_not_a_lost_boundary(tmp_path):
+    """eld keeps an .eh_frame terminator after `__fini_array_end`: the arrays are unchanged."""
+    def image(name: str, tail: int) -> Path:
+        (tmp_path / "t.c").write_text("int a = 1; void _start(void) { for (;;) a++; }\n")
+        (tmp_path / f"{name}.ld").write_text(
+            "ENTRY(_start)\nSECTIONS { . = 0x100000; .text : { __x_start = .; *(.text*) __x_end = .; "
+            + (f". += {tail}; " if tail else "") + "} .data : { *(.data*) } /DISCARD/ : { *(.note*) *(.eh_frame*) } }\n")
+        subprocess.run([CC, "-nostdlib", "-static", "-no-pie", "-fno-pic", "-ffreestanding", "-T", f"{name}.ld",
+                        "t.c", "-o", name], cwd=tmp_path, check=True, capture_output=True)
+        return tmp_path / name
+    ref = image("ref", 0)
+    for tail, flagged in ((4, False), (64, True)):
+        with open_elf(ref) as r, open_elf(image(f"new{tail}", tail)) as n:
+            assert any(f.what == "boundaries" for f in compare_layout(r, n, scripted=True)) is flagged
+
+
+@needs_cc
+def test_code_placed_in_another_order_by_a_script_is_an_error(tmp_path):
+    def image(name: str, order: str) -> Path:
+        (tmp_path / "t.c").write_text('__attribute__((section(".sys"))) void s(void) {}\nvoid _start(void) { for (;;) s(); }\n')
+        sections = {"text": ".text : { *(.text*) }", "sys": ".sys : { *(.sys) }", "ro": ".ro : { BYTE(1) }"}
+        (tmp_path / f"{name}.ld").write_text("ENTRY(_start)\nSECTIONS { . = 0x100000; "
+            + " ".join(sections[k] for k in order.split()) + " /DISCARD/ : { *(.note*) *(.eh_frame*) } }\n")
+        subprocess.run([CC, "-nostdlib", "-static", "-no-pie", "-fno-pic", "-ffreestanding", "-T", f"{name}.ld",
+                        "t.c", "-o", name], cwd=tmp_path, check=True, capture_output=True)
+        return tmp_path / name
+    with open_elf(image("ref", "text sys ro")) as r, open_elf(image("new", "text ro sys")) as n:
+        assert [f.level for f in compare_layout(r, n, scripted=True) if f.what == "order"] == ["error"]

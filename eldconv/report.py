@@ -78,9 +78,12 @@ def _outputs(r: dict) -> List[dict]:
 
 
 def _general(items: List[str], outputs: List[dict]) -> List[str]:
-    """Problems/warnings that are not about one output (those are listed under the output)."""
-    names = tuple(f"{o['output']}: " for o in outputs if o.get("validation") or o.get("differences"))
-    return [i for i in items if not (names and i.startswith(names))]
+    """Problems/warnings not already listed under an output, as one of its findings."""
+    listed = tuple(f"{o['output']}: {prefix}{f['message']}" for o in outputs
+                   for prefix, key in (("", "validation"), ("malformed ELF: ", "validation"),
+                                       ("", "differences"))
+                   for f in o.get(key, []))
+    return [i for i in items if not (listed and i.startswith(listed))]
 
 
 def _headline(r: dict) -> Tuple[str, str]:

@@ -13,11 +13,13 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from . import __version__, execstack
+from . import recipe as recipes
 from .converters.cmake import rewrite_cmake_cache_text, rewrite_cmake_presets_text, rewrite_cmake_text
 from .converters.gn import ARGS_GN, rewrite_gn_text, rewrite_ninja_text
 from .converters.autotools import (BUILD_SH_AUTOTOOLS, PATCH_LIBTOOL_SH, patch_libtool_text,
                                    rewrite_automake, rewrite_configure_ac)
-from .converters.make import needs_include, rewrite_make_text
+from .converters.ldscript import SCRIPT_SUFFIXES, rewrite_linker_script
+from .converters.make import ENTRY_POINT_NAMES, needs_include, rewrite_make_text
 from .converters.meson import BUILD_SH_MESON, inject_selection, rewrite_meson_text
 from .detect import (BuildInfo, SKIP_DIRS, classify_file, detect, iter_build_files,
                      looks_like_build_output)
@@ -53,10 +55,11 @@ SHIM_LD = r"""#!/bin/sh
 ELD="${ELDCONV_ELD:-@ELD@}"
 # Rebuilding "$@" costs O(n) per argument, seconds on a link with thousands of inputs, so
 # the filters below only run when one pass finds something for them to remove.
-plug=0; zh=0; rsp=0; stk=0; prev=
+plug=0; zh=0; rsp=0; stk=0; own=0; prev=
 for a in "$@"; do
   case "$a" in
     *liblto_plugin*|*LLVMgold*) plug=1;;
+    -fno-use-linker-plugin|-B@SHIM_DIR@|-B@SHIM_DIR@/) own=1;;
     -zibt|-zshstk|-zibtplt|-zcet-report=*|-zorigin|-zrewrite-endbr) zh=1;;
     -zexecstack|-znoexecstack|-r|--relocatable|-relocatable|-i|-Ur|--help|--version|-v|-V) stk=1;;
     @?*) rsp=1;;
@@ -126,6 +129,16 @@ if [ $plug = 1 ]; then
       -plugin-opt=*|--plugin-opt=*)
         if [ $gccplugin = 1 ]; then continue; fi;;
     esac
+    set -- "$@" "$a"
+  done
+fi
+#  - Drops the compiler-driver options eldconv adds to LDFLAGS when a makefile hands LDFLAGS to
+#    the linker itself (`$(LD) $(LDFLAGS)`): eld would ignore them with a warning.
+if [ $own = 1 ]; then
+  n=$#; i=0
+  while [ $i -lt $n ]; do
+    a="$1"; shift; i=$((i+1))
+    case "$a" in -fno-use-linker-plugin|-B@SHIM_DIR@|-B@SHIM_DIR@/) continue;; esac
     set -- "$@" "$a"
   done
 fi
@@ -210,6 +223,8 @@ set(ELD_SELECT_FLAGS "-B${ELD_SHIM_DIR}/@NOPLUGIN@")
 set(ELDCONV_GCC_FAT_LTO @FATLTO@)
 if(DEFINED ELDCONV_ORIGINAL_TOOLCHAIN)
   include("${ELDCONV_ORIGINAL_TOOLCHAIN}")
+  # try_compile projects read this file again, and need the cross compiler too
+  list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES ELDCONV_ORIGINAL_TOOLCHAIN)
 endif()
 @ORIG_INCLUDE@
 # 1) _INIT flags: honoured on first configure.
@@ -244,6 +259,23 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
                         $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-ffat-lto-objects>)
   endif()
 endif()
+# eld emits no x86_64 copy relocations: reach shared-library data through the GOT, or a program
+# using stdout and the like segfaults. ELDCONV_KEEP_DIRECT_ACCESS=1 turns this off.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$"
+   AND "$ENV{ELDCONV_KEEP_DIRECT_ACCESS}" STREQUAL "")
+  foreach(_lang C CXX)
+    if(NOT CMAKE_${_lang}_COMPILER_ID)
+      continue()
+    endif()
+    set(_eld_got -fPIC)
+    if(CMAKE_${_lang}_COMPILER_ID STREQUAL "GNU" AND CMAKE_${_lang}_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
+      set(_eld_got -mno-direct-extern-access)
+    elseif(CMAKE_${_lang}_COMPILER_ID MATCHES "Clang" AND CMAKE_${_lang}_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+      set(_eld_got -fno-direct-access-external-data)
+    endif()
+    add_compile_options($<$<COMPILE_LANGUAGE:${_lang}>:${_eld_got}>)
+  endforeach()
+endif()
 """
 
 COMPILER_PATH_MK = """# GCC and Clang also look for `ld` in COMPILER_PATH. Exported, it reaches every
@@ -267,10 +299,34 @@ ELD_SHIM_LD := $(ELD_SHIM_DIR)/ld
 ELD_SELECT_FLAGS := -B$(ELD_SHIM_DIR)/@NOPLUGIN@
 export ELDCONV_ELD := $(ELD)
 LDFLAGS += $(ELD_SELECT_FLAGS)
-LD := $(ELD_SHIM_LD)@FATLTO_MK@
-@COMPILER_PATH_MK@# Recursive builds ($(MAKE) -C sub) inherit these, so sub-makefiles do not need
+# LD is replaced only where it names a linker. A makefile that links with
+# $(LD) = some gcc or clang gets eld from the -B flag and COMPILER_PATH instead.
+ifneq ($(filter ld ld.% %-ld %-ld.bfd %-ld.gold %-ld.lld mold,$(notdir $(firstword $(LD)))),)
+LD := $(ELD_SHIM_LD)
+export LD
+endif@FATLTO_MK@
+@COPY_RELOCS_MK@@COMPILER_PATH_MK@# Recursive builds ($(MAKE) -C sub) inherit these, so sub-makefiles do not need
 # to include this file themselves.
-export ELD ELD_SHIM_DIR ELD_SHIM_LD ELD_SELECT_FLAGS LD
+export ELD ELD_SHIM_DIR ELD_SHIM_LD ELD_SELECT_FLAGS
+endif
+"""
+
+# eld's x86_64 backend emits no copy relocations, so a program that uses a shared library's data
+# (stdout, environ, C++ vtables) links and then segfaults. Compiled to reach external data through
+# the GOT it needs none. The first flag the compiler takes: GCC 12+, Clang, anything older.
+COPY_RELOCS_MK = """# eld emits no x86_64 copy relocations: reach shared-library data through the GOT, or a
+# program using stdout and the like segfaults. ELDCONV_KEEP_DIRECT_ACCESS=1 turns this off.
+# A makefile that names another CPU in CFLAGS compiles for it, whatever CC says; one that leaves
+# CC alone may compile with $(GCC).
+ifeq ($(ELDCONV_KEEP_DIRECT_ACCESS)$(filter -ffreestanding -mcmodel=kernel -march=rv% -mabi=ilp32% -mabi=lp64% -mcpu=% -mthumb,$(CFLAGS)),)
+ELD_CC := $(if $(filter default,$(origin CC)),$(or $(GCC),$(CC)),$(CC))
+ELD_CC_MACHINE := $(shell $(ELD_CC) -dumpmachine 2>/dev/null)
+ifneq ($(and $(filter x86_64-%,$(ELD_CC_MACHINE)),$(findstring linux,$(ELD_CC_MACHINE))),)
+ELD_GOT_FLAG := $(shell for f in -mno-direct-extern-access -fno-direct-access-external-data -fPIC; do \\
+  $(ELD_CC) $$f -Werror -E -x c /dev/null >/dev/null 2>&1 && { echo $$f; break; }; done)
+CFLAGS += $(ELD_GOT_FLAG)
+CXXFLAGS += $(ELD_GOT_FLAG)
+endif
 endif
 """
 
@@ -355,6 +411,7 @@ class ConversionReport:
     diagnostics: List[Diag] = field(default_factory=list)
     generated: List[str] = field(default_factory=list)
     version: str = __version__
+    recipe: Optional[str] = None
 
     @property
     def errors(self) -> List[Diag]:
@@ -366,7 +423,7 @@ class ConversionReport:
 
     def as_dict(self) -> dict:
         return {"version": self.version, "source": self.source, "dest": self.dest, "eld": self.eld,
-                "build": self.build, "files_rewritten": self.files_rewritten,
+                "build": self.build, "recipe": self.recipe, "files_rewritten": self.files_rewritten,
                 "generated": self.generated,
                 "diagnostics": [d.as_dict() for d in self.diagnostics],
                 "summary": {"errors": len(self.errors), "warnings": len(self.warnings),
@@ -509,6 +566,45 @@ def _convert_response_files(src: Path, dst: Path, linker: str, report: "Conversi
         d.message = f"response file converted in place ({'raw linker' if d.kind == 'rsp-linker' else 'driver'} arguments)"
 
 
+def _convert_linker_scripts(dst: Path, report: "ConversionReport", log: Log) -> None:
+    """Rewrite the linker scripts in the converted tree where eld reads them differently."""
+    for dirpath, dirnames, filenames in os.walk(dst):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = Path(dirpath, name)
+            # a symlink's target is visited itself when it is in the tree, and left alone if not
+            if not name.endswith(SCRIPT_SUFFIXES) or path.is_symlink() or not path.is_file():
+                continue
+            rel = str(path.relative_to(dst))
+            text = read_build_file(path)
+            new, diags = rewrite_linker_script(text, rel)
+            if new == text:
+                continue
+            write_build_file(path, new)
+            report.files_rewritten.append(rel)
+            report.diagnostics.extend(diags)
+            for d in diags:
+                log.diag(d.level, f"{rel}:{d.line}: {d.flag}: {d.message}")
+
+
+def _apply_recipe(src: Path, dst: Path, report: "ConversionReport", log: Log) -> None:
+    """A tree eldconv has a recipe for: its fixes, and what is still to be fetched."""
+    recipe = recipes.detect(src)
+    if recipe is None:
+        return
+    report.recipe = recipe["name"]
+    changed, notes = recipes.apply_fixups(recipe, dst)
+    report.files_rewritten += [f for f in changed if f not in report.files_rewritten]
+    for note in notes:
+        log.info(note)
+        report.diagnostics.append(Diag("info", "recipe", "fixed, or it builds with no linker: " + note))
+    lacking = recipes.missing_setup(recipe, src)
+    if lacking:
+        report.diagnostics.append(Diag(
+            "warn", "recipe", f"parts of {recipe['title']} are not fetched, so some projects cannot be "
+            "built; convert with --setup, or run: " + "; ".join(" ".join(c) for c in lacking)))
+
+
 class ConversionError(ValueError):
     """The request cannot be carried out (bad paths, nothing to convert, ...)."""
 
@@ -644,6 +740,11 @@ def _convert(src: Path, dst: Path, final: Path, eld: str, source_linker: Optiona
     gn_select = f"-B{final / SHIM_DIR}/{noplugin}"
 
     need_eld_mk = False
+    rooted = any((src / n).is_file() for n in ENTRY_POINT_NAMES)
+    if info.system == "make" and not rooted:
+        report.diagnostics.append(Diag(
+            "info", "makefiles", "none at the top of the tree, so each project makefile includes "
+            "eld.mk; build and check one project directory at a time (`eldconv check DST/<dir>`)"))
     for f in info.files:
         rel = f.relative_to(src)
         target = dst / rel
@@ -685,7 +786,7 @@ def _convert(src: Path, dst: Path, final: Path, eld: str, source_linker: Optiona
             # Only a Make build gets eld.mk pulled into its entry points; in a
             # CMake/Meson/Autotools tree a stray Makefile is not how it builds,
             # unless it now runs $(ELD_SHIM_LD) itself.
-            want = (needs_include(text, probe, depth, f.name) if info.system == "make"
+            want = (needs_include(text, probe, depth, f.name, rooted) if info.system == "make"
                     else "$(ELD_SHIM_LD)" in probe)
             new, diags = rewrite_make_text(text, linker, str(rel), mk_rel, add_include=want)
             need_eld_mk = need_eld_mk or want
@@ -702,6 +803,8 @@ def _convert(src: Path, dst: Path, final: Path, eld: str, source_linker: Optiona
             report.files_rewritten.append(str(rel))
 
     _convert_response_files(src, dst, linker, report, log)
+    _convert_linker_scripts(dst, report, log)
+    _apply_recipe(src, dst, report, log)
 
     # build files that were copied but never scanned (they live under a directory
     # detect() skips, e.g. an in-tree build dir) still carry the old linker flags
@@ -713,6 +816,8 @@ def _convert(src: Path, dst: Path, final: Path, eld: str, source_linker: Optiona
     for rel in sorted(copied_build_files - scanned):
         if rel.name in generated_names or SHIM_DIR in rel.parts:
             continue
+        if (dst / rel).is_symlink() and (dst / rel).resolve().is_relative_to(dst.resolve()):
+            continue   # another name for a file of this tree, which is looked at under its own
         report.diagnostics.append(Diag("warn", str(rel),
                                        "build file in a skipped directory: copied unchanged, "
                                        "still selects the old linker", str(rel)))
@@ -754,15 +859,7 @@ def _convert(src: Path, dst: Path, final: Path, eld: str, source_linker: Optiona
                .replace("@DIR@", ninja_dirs[0]), executable=True)
         report.generated.append(BUILD_SCRIPT)
     elif info.system == "cmake":
-        orig_inc = ""
-        if original_toolchain:
-            orig_inc = f'include("{original_toolchain}")'
-        tc = (TOOLCHAIN_CMAKE.replace("@VERSION@", __version__).replace("@ELD@", eld)
-              .replace("@SHIM@", SHIM_DIR).replace("@PROJECT_INCLUDE@", PROJECT_INCLUDE)
-              .replace("@ORIG_INCLUDE@", orig_inc).replace("@NOPLUGIN@", noplugin)
-              .replace("@FATLTO@", "ON" if gcc_lto else "OFF"))
-        _write(dst / TOOLCHAIN_FILE, tc)
-        _write(dst / PROJECT_INCLUDE, PROJECT_INCLUDE_CMAKE)
+        _write_cmake_selection(dst, eld, original_toolchain, noplugin, gcc_lto)
         _write(dst / BUILD_SCRIPT, BUILD_SH_CMAKE.replace("@ELD@", eld).replace("@TOOLCHAIN@", TOOLCHAIN_FILE)
                .replace("@EXTRA@", extra_cmake_args), executable=True)
         report.generated += [TOOLCHAIN_FILE, PROJECT_INCLUDE, BUILD_SCRIPT]
@@ -794,10 +891,15 @@ def _convert(src: Path, dst: Path, final: Path, eld: str, source_linker: Optiona
         _write(dst / BUILD_SCRIPT, BUILD_SH_MAKE.replace("@ELD@", eld), executable=True)
         report.generated.append(BUILD_SCRIPT)
         need_eld_mk = True
+        # a Make tree can hold CMake projects too, which eld.mk does not reach
+        if any(f.name == "CMakeLists.txt" for f in info.files):
+            _write_cmake_selection(dst, eld, original_toolchain, noplugin, gcc_lto)
+            report.generated += [TOOLCHAIN_FILE, PROJECT_INCLUDE]
     if need_eld_mk:
         _write(dst / MK_FILE, ELD_MK.replace("@VERSION@", __version__).replace("@ELD@", eld)
                .replace("@SHIM@", SHIM_DIR).replace("@NOPLUGIN@", noplugin)
                .replace("@FATLTO_MK@", FATLTO_MK if gcc_lto else "")
+               .replace("@COPY_RELOCS_MK@", COPY_RELOCS_MK)
                .replace("@COMPILER_PATH_MK@",
                         COMPILER_PATH_MK_KBUILD if (src / "scripts" / "Kbuild.include").exists()
                         else COMPILER_PATH_MK))
@@ -812,6 +914,18 @@ def _convert(src: Path, dst: Path, final: Path, eld: str, source_linker: Optiona
     log.step(f"done: {len(report.files_rewritten)} file(s) rewritten, "
              f"{len(report.errors)} error(s), {len(report.warnings)} warning(s)")
     return report
+
+
+def _write_cmake_selection(dst: Path, eld: str, original_toolchain: Optional[str], noplugin: str,
+                           gcc_lto: bool) -> None:
+    """The toolchain file and project-include hook that select eld for CMake."""
+    orig_inc = f'include("{original_toolchain}")' if original_toolchain else ""
+    tc = (TOOLCHAIN_CMAKE.replace("@VERSION@", __version__).replace("@ELD@", eld)
+          .replace("@SHIM@", SHIM_DIR).replace("@PROJECT_INCLUDE@", PROJECT_INCLUDE)
+          .replace("@ORIG_INCLUDE@", orig_inc).replace("@NOPLUGIN@", noplugin)
+          .replace("@FATLTO@", "ON" if gcc_lto else "OFF"))
+    _write(dst / TOOLCHAIN_FILE, tc)
+    _write(dst / PROJECT_INCLUDE, PROJECT_INCLUDE_CMAKE)
 
 
 def load_report(dst: Path) -> Optional[dict]:

@@ -9,7 +9,9 @@ to the reference linker's and reports the differences that change how the image 
   but loaded read-only), or no longer covered by PT_GNU_RELRO;
 - PT_LOAD alignment smaller than the reference's (the image no longer maps on larger pages);
 - for an image placed by a linker script (`-T`): another base address, sections in another
-  order, or a section loaded at another physical address (LMA);
+  order, or a section loaded at another physical address (LMA) -- unless it has nothing to
+  load, or in both images it loads right after the content before it (`AT>`), where the
+  address only moves with the size of that content;
 - a symbol that marks the start or end of a section (`__bss_start`, `__start_foo`, `_etext`)
   no longer doing so, and a `*_start`/`*_end` range that holds data in the reference and is
   empty in eld's output.
@@ -70,6 +72,22 @@ def _load_of(e: ELF, s: Shdr):
         if p.type == PT_LOAD and p.vaddr <= s.addr < p.vaddr + max(p.memsz, 1):
             return p
     return None
+
+
+def _lma_of(e: ELF, s: Shdr):
+    p = _load_of(e, s)
+    return None if p is None else s.addr + p.paddr - p.vaddr
+
+
+def _follows(e: ELF, secs: List[Shdr], s: Shdr) -> bool:
+    """Whether `s` loads where the content before it ends (within its alignment): placed by
+    `AT>REGION` or by default, not at an address of its own."""
+    lma = _lma_of(e, s)
+    for o in secs:
+        start = None if o is s or o.type == SHT_NOBITS else _lma_of(e, o)
+        if start is not None and start + o.size <= lma < start + o.size + max(s.addralign, 8):
+            return True
+    return False
 
 
 def _inside(e: ELF, s: Shdr, ptype: int) -> bool:
@@ -244,12 +262,18 @@ def compare_layout(ref: ELF, new: ELF, scripted: bool = False) -> List[Finding]:
     no = [n for n in sorted(common, key=lambda n: nsec[n].addr)]
     moved = _moved(ro, no)
     if moved:
-        add("warn" if scripted else "info", "order",
+        # code elsewhere in a scripted image is outside what an MPU region or the boot code covers
+        code = any(nsec[n].flags & SHF_EXECINSTR for n in moved)
+        add(("error" if code else "warn") if scripted else "info", "order",
             f"{len(moved)} section(s) placed in another order than the reference: {_names(moved)}")
     rbase = min((p.vaddr for p in rl), default=None)
     nbase = min((p.vaddr for p in nl), default=None)
     if rbase is not None and nbase is not None and rbase != nbase and ref.type == 2:
-        add("error" if scripted else "info", "base",
+        # one linker may map the ELF headers below the first section and the other not: the
+        # contents are then where they were
+        same_start = min((s.addr for s in rsec.values()), default=None) \
+            == min((s.addr for s in nsec.values()), default=None)
+        add("error" if scripted and not same_start else "info", "base",
             f"image starts at {nbase:#x}; the reference starts at {rbase:#x}")
     shifted = [n for n in ro if rsec[n].addr != nsec[n].addr]
     if shifted and (scripted or ref.type == 2):
@@ -257,12 +281,25 @@ def compare_layout(ref: ELF, new: ELF, scripted: bool = False) -> List[Finding]:
         add("info", "placement",
             f"{len(shifted)} section(s) at another address, from {first} on "
             f"({nsec[first].addr:#x}; the reference has {rsec[first].addr:#x})")
-    lma = []
+    lma, floated = [], []
     for n in common:
         a, b = _load_of(ref, rsec[n]), _load_of(new, nsec[n])
-        if a is not None and b is not None and (a.paddr - a.vaddr) != (b.paddr - b.vaddr):
-            lma.append(f"{n} at {nsec[n].addr + b.paddr - b.vaddr:#x} "
-                       f"(reference {rsec[n].addr + a.paddr - a.vaddr:#x})")
+        if a is None or b is None or (a.paddr - a.vaddr) == (b.paddr - b.vaddr):
+            continue
+        if SHT_NOBITS in (rsec[n].type, nsec[n].type):
+            continue   # nothing is loaded from its address
+        entry = (f"{n} at {nsec[n].addr + b.paddr - b.vaddr:#x} "
+                 f"(reference {rsec[n].addr + a.paddr - a.vaddr:#x})")
+        # loaded in place in one and copied from elsewhere in the other is never a mere shift
+        same_kind = (a.paddr == a.vaddr) == (b.paddr == b.vaddr)
+        if same_kind and _follows(ref, list(rsec.values()), rsec[n]) \
+                and _follows(new, list(nsec.values()), nsec[n]):
+            floated.append(entry)
+        else:
+            lma.append(entry)
+    if floated:
+        add("info", "lma", f"{len(floated)} section(s) load at another address because what comes "
+                           f"before them is another size: {_names(floated, 4)}")
     if lma:
         add("error" if scripted else "warn", "lma",
             f"{len(lma)} section(s) loaded at another physical address (LMA): {_names(lma, 4)}")
@@ -281,11 +318,18 @@ def compare_layout(ref: ELF, new: ELF, scripted: bool = False) -> List[Finding]:
     rplaced, nplaced = list(rsec.values()), list(nsec.values())
     off: List[str] = []
     off_linker: List[str] = []
+    # the end of a range that holds as much as in the reference, with a few bytes after it
+    # in the section (an .eh_frame terminator, padding): the range itself is as it was
+    whole = {b for a, b in _pairs(rm) if a in nm and b in nm and nm[b] - nm[a] == rm[b] - rm[a]}
+    whole |= {a for a, b in _pairs(rm) if b in whole and rm[a] == rm[b]}    # an empty range
     for name, value in rm.items():
         if name not in nm:
             continue
         edges = {(s, w) for s, w in _edges(rplaced, value) if s in nsec}
         if not edges or edges & _edges(nplaced, nm[name]):
+            continue
+        if name in whole and any(w == "end" and 0 < nsec[s].addr + nsec[s].size - nm[name] <= 8
+                                 for s, w in edges):
             continue
         s, w = sorted(edges)[0]
         desc = f"{name} (the {w} of {s} in the reference)"

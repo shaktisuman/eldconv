@@ -124,9 +124,74 @@ A bare word is a target; `VAR=VAL` is a make variable. Variables are also given 
 
 Recursive makes (`$(MAKE) -C sub`) work: `eld.mk` exports `LD`, the `-B` flag and `COMPILER_PATH`
 with absolute paths, so sub-makefiles that rebuild their own `LDFLAGS` still reach the shim.
+`LD` is replaced only where it names a linker; a makefile that links through `LD = arm-none-eabi-gcc`
+keeps its compiler and gets eld from `-B` and `COMPILER_PATH`.
 
 Linux kernel / Kbuild trees are detected (`scripts/Kbuild.include`): `COMPILER_PATH` is then *not*
 exported, so host tools (`fixdep`, `modpost`) keep using the host linker and only target links use eld.
+
+### Trees of many projects (FreeRTOS)
+
+eldconv knows FreeRTOS: which demos can be built, the settings each needs, what has to be fetched,
+and why the others are left out. One command fetches, converts and checks them all:
+
+```sh
+git clone https://github.com/FreeRTOS/FreeRTOS.git
+eldconv convert FreeRTOS FreeRTOS-eld --eld PATH --setup --check
+```
+
+`check` on the top of the converted tree builds every listed project with eld and with its own
+linker, compares the two, and writes `eldconv-tree.md`. It exits non-zero unless every listed
+project was built and passed, so a missing toolchain shows as `not run`, not as success.
+
+```sh
+eldconv check FreeRTOS-eld --eld PATH                      # everything
+eldconv check FreeRTOS-eld --eld PATH --only RISC-V        # projects whose directory has RISC-V
+eldconv check FreeRTOS-eld/FreeRTOS/Demo/Posix_GCC --eld PATH   # one project, with its full report
+```
+
+- `--setup` runs `git submodule update --init` for the submodules the demos need, in `SRC`, and
+  moves the kernel's community ports to the commit two community demos were written for. Without
+  it, `convert` prints the commands.
+- eldconv installs no compilers. Put the ones you have on `PATH`: `arm-none-eabi-gcc` with newlib,
+  `riscv64-unknown-elf-gcc` with picolibc, host `gcc` and `cmake`; `aarch64-none-elf-gcc` (Arm GNU
+  Toolchain) for the Cortex-R82 demos; `pkg-config` and libslirp headers for the Posix TCP demo.
+- Stand-ins for older compiler names (`arm-elf-gcc`, `riscv32-unknown-elf-gcc`) are written to
+  `eldconv-tools/`. Where a RISC-V compiler has no default C library, or needs `zicsr` spelled out,
+  they add `--specs=picolibc.specs` and `_zicsr_zifencei`. Both builds use them.
+- Some demos do not build with any current toolchain, or leave to the linker what eld does
+  differently. Their fixes are applied to the converted tree and the reference copy, never to `SRC`,
+  and listed in the report.
+- A project writes into directories others share, so files a build leaves outside its own
+  directory are removed before the next one.
+
+The list is in [`eldconv/data/freertos.json`](../eldconv/data/freertos.json). For a tree eldconv has
+no list for, convert the whole tree (projects use each other's sources) and give `check` one project
+directory at a time. A directory with both a makefile and a `CMakeLists.txt` is checked with `make`.
+
+### Linker scripts
+
+eld reads a few things in a GNU ld script differently. `convert` rewrites them in the converted
+tree so that GNU ld would still read them as before, and lists each in the report:
+
+| in the script | eld | rewritten as |
+|---|---|---|
+| `libc.a ( * )` in a section pattern (often under `/DISCARD/`) | does not open `libc.a`: undefined `memcpy` in a `-nostdlib` link | `INPUT(libc.a)` added |
+| `. = 0x400;` inside an output section | takes it as an address: the section is near 2^64 bytes | `. = <section start> + 0x400;` |
+| `.data.start : { x = LOADADDR(.data.start); }` with an orphan section after it | records the address from before the orphan: startup copies the wrong data | `x = LOADADDR(.data)` |
+| `*(.bss)` only, built with `-fdata-sections` | puts orphan `.bss.*` after the heap, which then overlaps them | a section after `.bss` collects them |
+| `MEMORY` regions without `(rwx)` attributes, and a section the script does not mention | stops: `No memory region assigned` | attributes added |
+| `rom (rxa)` | puts writable unmentioned sections into ROM | `rom (rx)` |
+| `.bss : { } >ram AT>rom` | counts `.bss` against `rom`, which can overflow | `AT>ram` (`LOADADDR(.bss)` then gives its RAM address; reported) |
+| `.eh_frame` not mentioned, script starting at 0 or using `AT(symbol)` | `Not enough space for program headers` | `.eh_frame` kept at the end of `.text` |
+
+One difference `convert` cannot rewrite, because the script does not name the section: eld can put
+**code the script does not mention** somewhere else than GNU ld does, for instance outside the memory
+an MPU region allows to execute. `check` fails such an image (`order`); name the section in the
+script, where the GNU ld map file shows it.
+
+Scripts generated during the build, and offsets written with anything but numbers and symbols the
+script sets to numbers, are left alone.
 
 ### Cross builds and the Linux kernel
 
@@ -395,6 +460,7 @@ Typical `error` items: `--icf=*` (size grows), `-z pack-relative-relocs` (no REL
 | `ELDCONV_KEEP_GCC_PLUGIN` | shim | do not strip GCC's LTO plugin arguments |
 | `ELDCONV_KEEP_Z_HINTS` | shim | do not strip `-z ibt/shstk/cet-report/origin` |
 | `ELDCONV_KEEP_STACK` | shim | do not decide the stack from the inputs' `.note.GNU-stack` sections (eld then writes no `PT_GNU_STACK` unless the link names `-z [no]execstack`) |
+| `ELDCONV_KEEP_DIRECT_ACCESS` | `eld.mk`, `eld-project-include.cmake` | do not compile x86_64 Linux code to reach external data through the GOT (programs using shared-library data then crash) |
 | `ELDCONV_TEST_ELD` | tests | run the e2e tests against a real ld.eld |
 | `XDG_CACHE_HOME` | `--eld-surface auto` | where probed snapshots are cached (`$XDG_CACHE_HOME/eldconv`, default `~/.cache/eldconv`) |
 | `JOBS` | `build-eld.sh` | parallelism |
@@ -424,8 +490,11 @@ know. If it comes from the build at run time, add it to the shim filter or fix t
 a file, report it with `eldconv flags`.
 
 **`undefined data symbol(s) with no relocation`**: the produced executable would crash. This is the eld
-x86_64 copy-relocation limitation (still present in current eld). Use an aarch64/arm/riscv target, or
-`--allow-unresolved-data` to check the rest.
+x86_64 copy-relocation limitation (still present in current eld). Converted Make and CMake builds
+compile x86_64 Linux code with `-mno-direct-extern-access` (Clang:
+`-fno-direct-access-external-data`), which needs no copy relocations. The error remains for objects
+built another way (another build system, a prebuilt library, a `CFLAGS=` given on make's command
+line): build them with that flag or `-fPIC`, or pass `--allow-unresolved-data` to check the rest.
 
 **`eld ignored the named version nodes of these version scripts`**: this ld.eld was built without
 `-DELD_ENABLE_SYMBOL_VERSIONING=ON` (the CMake default is OFF), so a `zlib.map`-style script
